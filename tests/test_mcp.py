@@ -111,10 +111,21 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(applied.isError, applied.content)
             run_id = applied.structuredContent["run_id"]
             self.assertTrue((self.root / "state" / "backups" / run_id / "manifest.json").is_file())
+            unreviewed_rollback = await session.call_tool(
+                "rollback_changes", {"run_id": run_id, "confirmation": 'rollback "AllowedIPs"'}
+            )
+            self.assertTrue(unreviewed_rollback.isError)
             run = await session.call_tool("review_run", {"run_id": run_id})
+            self.assertFalse(run.isError, run.content)
+            self.assertEqual(run.structuredContent["confirmation_phrase"], 'rollback "AllowedIPs"')
+            self.assertIn("FINAL APPROVAL", run.content[0].text)
+            for bad in (f"ROLLBACK {run_id}", "yes", 'deploy "AllowedIPs"'):
+                refused = await session.call_tool(
+                    "rollback_changes", {"run_id": run_id, "confirmation": bad}
+                )
+                self.assertTrue(refused.isError, bad)
             restored = await session.call_tool(
-                "rollback_changes",
-                {"run_id": run_id, "approval_phrase": run.structuredContent["approval_phrase"]},
+                "rollback_changes", {"run_id": run_id, "confirmation": "Rollback AllowedIPs"}
             )
             self.assertFalse(restored.isError, restored.content)
             current = await session.call_tool(
@@ -160,6 +171,39 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.service.client = client
         applied = self.adapter.apply(planned["plan_file"], 'deploy "AllowedIPs"')
         self.assertTrue(applied["report"]["successful"])
+
+    async def test_rollback_review_is_specific_and_keeps_pending_when_disconnected(self):
+        def apply(note):
+            planned = self.adapter.planned(
+                self.service.watchlists(
+                    {
+                        "request": "plan",
+                        "targets": self.target.key,
+                        "alias": "AllowedIPs",
+                        "action": "update",
+                        "key_column": "IP",
+                        "key_value": "10.0.0.1",
+                        "values": {"Note": note},
+                    }
+                )
+            )
+            self.adapter.review(planned["plan_file"])
+            return self.adapter.apply(planned["plan_file"], 'deploy "AllowedIPs"')["run_id"]
+
+        first = apply("first")
+        self.adapter.review_run(first)
+        second = apply("second")
+        self.adapter.review_run(second)
+        # Only the most recently reviewed run can be rolled back.
+        stale = self.adapter.call(lambda: self.adapter.rollback(first, 'rollback "AllowedIPs"'))
+        self.assertTrue(stale.isError)
+        client, self.service.client = self.service.client, None
+        offline = self.adapter.call(lambda: self.adapter.rollback(second, 'rollback "AllowedIPs"'))
+        self.assertTrue(offline.isError)
+        self.assertIn("Connect to Azure first", offline.content[0].text)
+        self.service.client = client
+        report = self.adapter.rollback(second, 'rollback "AllowedIPs"')
+        self.assertTrue(report["report"]["successful"], report)
 
     def test_no_change_review_has_no_approval_prompt(self):
         from sentinel_automation.mcp_server import result_text
@@ -255,12 +299,19 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         run_id = applied.structuredContent["run_id"]
-        denied = invoke(
-            "rollback_changes", run_id=run_id, approval_phrase=f"ROLLBACK {run_id}", force=True
-        )
+        run = invoke("review_run", run_id=run_id).structuredContent
+        phrase, force_phrase = run["confirmation_phrase"], run["force_confirmation_phrase"]
+        self.assertTrue(phrase.startswith('rollback "'))
+        self.assertTrue(force_phrase.startswith('force rollback "'))
+        # force needs the force phrase, and the normal phrase cannot be used with force
+        denied = invoke("rollback_changes", run_id=run_id, confirmation=phrase, force=True)
         self.assertTrue(denied.isError)
-        restored = invoke("rollback_changes", run_id=run_id, approval_phrase=f"ROLLBACK {run_id}")
+        denied = invoke("rollback_changes", run_id=run_id, confirmation=force_phrase)
+        self.assertTrue(denied.isError)
+        restored = invoke("rollback_changes", run_id=run_id, confirmation=phrase)
         self.assertFalse(restored.isError, restored.content)
+        replay = invoke("rollback_changes", run_id=run_id, confirmation=phrase)
+        self.assertTrue(replay.isError)
 
     def test_confirmation_phrase_matching(self):
         from sentinel_automation.mcp_server import confirmation_matches, confirmation_phrase
@@ -276,6 +327,11 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(confirmation_matches('deploy "A"', two))
         self.assertFalse(confirmation_matches('deploy "A", "B", "C"', two))
         self.assertFalse(confirmation_matches('deploy "A"', []))
+        self.assertTrue(confirmation_matches('Rollback "A"', ["A"], "rollback"))
+        self.assertTrue(confirmation_matches('force rollback "A"', ["A"], "force rollback"))
+        self.assertFalse(confirmation_matches('force rollback "A"', ["A"], "rollback"))
+        self.assertFalse(confirmation_matches('rollback "A"', ["A"], "force rollback"))
+        self.assertFalse(confirmation_matches('deploy "A"', ["A"], "rollback"))
 
     async def test_offline_startup_from_unrelated_working_directory(self):
         from mcp import ClientSession, StdioServerParameters
