@@ -54,7 +54,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(tools), 18)
             self.assertTrue(tools["get_watchlist"].annotations.readOnlyHint)
             self.assertTrue(tools["apply_changes"].annotations.destructiveHint)
-            self.assertIn("approval_phrase", tools["apply_changes"].inputSchema["required"])
+            self.assertIn("confirmation", tools["apply_changes"].inputSchema["required"])
             status = await session.call_tool("sentinel_status", {})
             self.assertFalse(status.isError)
             self.assertEqual(status.structuredContent["transport"], "stdio")
@@ -77,20 +77,26 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(details["deployment_review"]["workspaces"], [self.target.key])
             unreviewed = await session.call_tool(
                 "apply_changes",
-                {"plan_file": details["plan_file"], "approval_phrase": details["approval_phrase"]},
+                {"plan_file": details["plan_file"], "confirmation": 'deploy "AllowedIPs"'},
             )
             self.assertTrue(unreviewed.isError)
             reviewed = await session.call_tool("review_plan", {"plan_file": details["plan_file"]})
             self.assertFalse(reviewed.isError)
-            self.assertEqual(reviewed.structuredContent["next_step"], "await_user_approval")
+            self.assertEqual(
+                reviewed.structuredContent["next_step"], "await_user_typed_confirmation"
+            )
+            self.assertEqual(
+                reviewed.structuredContent["confirmation_phrase"], 'deploy "AllowedIPs"'
+            )
             self.assertIn("DEPLOYMENT REVIEW", reviewed.content[0].text)
             self.assertIn("CHANGE SUMMARY", reviewed.content[0].text)
             self.assertIn("BEFORE / AFTER", reviewed.content[0].text)
-            self.assertIn("Apply this saved plan", reviewed.content[0].text)
+            self.assertIn('type exactly: deploy "AllowedIPs"', reviewed.content[0].text)
             rejected = await session.call_tool(
-                "apply_changes", {"plan_file": details["plan_file"], "approval_phrase": "APPLY"}
+                "apply_changes", {"plan_file": details["plan_file"], "confirmation": "yes"}
             )
             self.assertTrue(rejected.isError)
+            self.assertIn('deploy "AllowedIPs"', rejected.content[0].text)
             current = await session.call_tool(
                 "get_watchlist", {"workspace": self.target.key, "alias": "AllowedIPs"}
             )
@@ -99,7 +105,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 "apply_changes",
                 {
                     "plan_file": details["plan_file"],
-                    "approval_phrase": details["approval_phrase"],
+                    "confirmation": "Deploy “AllowedIPs”",
                 },
             )
             self.assertFalse(applied.isError, applied.content)
@@ -128,7 +134,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("rollback_changes", names)
         self.assertIn("plan_rule_change", names)
         readonly = SentinelMcp(self.service, read_only=True)
-        self.assertTrue(readonly.call(lambda: readonly.apply("test.json", "APPLY")).isError)
+        self.assertTrue(readonly.call(lambda: readonly.apply("test.json", 'deploy "x"')).isError)
 
     async def test_review_is_specific_to_plan_and_current_session(self):
         def plan(note):
@@ -150,12 +156,12 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.review(first["plan_file"])
         second = plan("second")
         denied = self.adapter.call(
-            lambda: self.adapter.apply(second["plan_file"], second["approval_phrase"])
+            lambda: self.adapter.apply(second["plan_file"], second["confirmation_phrase"])
         )
         self.assertTrue(denied.isError)
         restarted = SentinelMcp(self.service)
         denied = restarted.call(
-            lambda: restarted.apply(first["plan_file"], first["approval_phrase"])
+            lambda: restarted.apply(first["plan_file"], first["confirmation_phrase"])
         )
         self.assertTrue(denied.isError)
         self.assertEqual(
@@ -193,9 +199,15 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         applied = invoke(
             "apply_changes",
             plan_file=details["plan_file"],
-            approval_phrase=details["approval_phrase"],
+            confirmation=reviewed.structuredContent["confirmation_phrase"],
         )
         self.assertFalse(applied.isError, applied.content)
+        replay = invoke(
+            "apply_changes",
+            plan_file=details["plan_file"],
+            confirmation=reviewed.structuredContent["confirmation_phrase"],
+        )
+        self.assertTrue(replay.isError)
         self.assertFalse(
             self.service.client.get_rule(self.target, rule_id)["properties"]["triggeringLogic"][
                 "isEnabled"
@@ -208,6 +220,21 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(denied.isError)
         restored = invoke("rollback_changes", run_id=run_id, approval_phrase=f"ROLLBACK {run_id}")
         self.assertFalse(restored.isError, restored.content)
+
+    def test_confirmation_phrase_matching(self):
+        from sentinel_automation.mcp_server import confirmation_matches, confirmation_phrase
+
+        one = ["Close benign"]
+        self.assertEqual(confirmation_phrase(one), 'deploy "Close benign"')
+        for ok in ('deploy "Close benign"', "DEPLOY  “close benign”", "deploy Close benign"):
+            self.assertTrue(confirmation_matches(ok, one), ok)
+        for bad in ("yes", "deploy", 'deploy "Other"', 'apply "Close benign"', "", None):
+            self.assertFalse(confirmation_matches(bad, one), bad)
+        two = ["A", "B"]
+        self.assertTrue(confirmation_matches('deploy "B", "A"', two))
+        self.assertFalse(confirmation_matches('deploy "A"', two))
+        self.assertFalse(confirmation_matches('deploy "A", "B", "C"', two))
+        self.assertFalse(confirmation_matches('deploy "A"', []))
 
     async def test_offline_startup_from_unrelated_working_directory(self):
         from mcp import ClientSession, StdioServerParameters
