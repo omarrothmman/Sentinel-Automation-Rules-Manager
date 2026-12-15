@@ -47,8 +47,10 @@ for changes across workspaces. Plans only write local previews, never Azure.
 Present the exact workspace scope and before/after changes in readable tables. Ask the
 user to type the confirmation_phrase before calling apply_changes.
 The server checks the confirmation text but cannot prove a human typed it.
-Do not invent or claim approval. Rollback requires review of the run and explicit approval;
-never use force unless the user specifically approves overwriting later changes.
+Do not invent or claim approval. ROLLBACK follows the same rule: call review_run, show it, ask
+the user to type its confirmation_phrase (rollback "Rule name"), STOP, and pass their own
+message verbatim as confirmation. Never use force unless the user explicitly wants to
+overwrite later changes and types the force_confirmation_phrase (force rollback "Rule name").
 Report per-workspace failures and run IDs. Do not hide partial success. Use error code,
 message, HTTP status, request ID, and details rather than dumping JSON to the user.
 The GUI, CLI and MCP share inventory, plans, and backups. Writes are individual Azure
@@ -75,7 +77,14 @@ def readable(value: Any, indent: int = 0) -> str:
 
 def result_text(data: dict[str, Any]) -> str:
     if "plan" not in data:
-        return readable(data)
+        text = readable(data)
+        if data.get("next_step") == "await_user_typed_confirmation":
+            text += (
+                f"\n\n## FINAL APPROVAL\n{data['approval_question']}\n"
+                "STOP here. The user must type the confirmation themselves in their next message. "
+                "Do not type it for them and do not call the write tool until they do."
+            )
+        return text
     plan = data["plan"]
     review = data["deployment_review"]
     lines = [
@@ -132,25 +141,44 @@ def deploy_subjects(plan: dict[str, Any]) -> list[str]:
     return names
 
 
-def confirmation_phrase(names: list[str]) -> str:
-    return "deploy " + ", ".join(f'"{name}"' for name in names)
+ROLLBACK_STATUSES = ("created", "updated")
+
+
+def rollback_subjects(manifest: dict[str, Any]) -> list[str]:
+    """Names in a run that a rollback could write to: attempted or completed changes."""
+    names: list[str] = []
+    for result in manifest.get("results", []):
+        if not result.get("write_attempted") and result.get("status") not in ROLLBACK_STATUSES:
+            continue
+        name = result.get("alias") or result.get("display_name") or result.get("rule_id")
+        if name and str(name) not in names:
+            names.append(str(name))
+    return names
+
+
+def rollback_verb(force: bool) -> str:
+    return "force rollback" if force else "rollback"
+
+
+def confirmation_phrase(names: list[str], verb: str = "deploy") -> str:
+    return f"{verb} " + ", ".join(f'"{name}"' for name in names)
 
 
 def _normalize(text: str) -> str:
     return " ".join(str(text).translate(_QUOTES).split()).casefold()
 
 
-def confirmation_matches(text: str, names: list[str]) -> bool:
-    """Accept deploy "Name" (any case, curly quotes, names in any order, or unquoted if one)."""
+def confirmation_matches(text: str, names: list[str], verb: str = "deploy") -> bool:
+    """Accept <verb> "Name" (any case, curly quotes, names in any order, or unquoted if one)."""
     if not names or not isinstance(text, str):
         return False
     given = _normalize(text)
-    match = re.fullmatch(r"deploy\s+(.+)", given)
+    match = re.fullmatch(re.escape(verb) + r"\s+(.+)", given)
     if not match:
         return False
     body = match.group(1).strip()
     expected = {_normalize(name) for name in names}
-    if given == _normalize(confirmation_phrase(names)):
+    if given == _normalize(confirmation_phrase(names, verb)):
         return True
     if len(names) == 1 and body == next(iter(expected)):
         return True
@@ -166,6 +194,8 @@ class SentinelMcp:
         self.lock = threading.RLock()
         # Integrity hash of the most recently reviewed plan; only it can be applied, once.
         self.awaiting_confirmation: str | None = None
+        # Run ID of the most recently reviewed run; only it can be rolled back, once.
+        self.awaiting_rollback: str | None = None
 
     def call(self, action: Callable[[], dict[str, Any]]) -> Any:
         from mcp.types import CallToolResult, TextContent
@@ -270,15 +300,55 @@ class SentinelMcp:
         run_id, report = apply_plan(client, plan, self.service.config.state_dir)
         return {"run_id": run_id, "report": report}
 
-    def rollback(self, run_id: str, approval_phrase: str, force: bool = False) -> dict[str, Any]:
+    def review_run(self, run_id: str) -> dict[str, Any]:
+        manifest = self.run_report(run_id)
+        names = rollback_subjects(manifest)
+        result: dict[str, Any] = {"report": manifest, "approval_required": bool(names)}
+        if not names:
+            result["approval_question"] = "This run made no changes that can be rolled back."
+            result["next_step"] = "done"
+            return result
+        self.awaiting_rollback = run_id
+        phrase = confirmation_phrase(names, rollback_verb(False))
+        force_phrase = confirmation_phrase(names, rollback_verb(True))
+        result.update(
+            {
+                "confirmation_phrase": phrase,
+                "force_confirmation_phrase": force_phrase,
+                "approval_question": (
+                    f"Rolling back restores {len(names)} item(s) to their state before this run. "
+                    f"To roll back in Azure, type exactly: {phrase}"
+                ),
+                "force_note": (
+                    "Only if the user explicitly wants to overwrite changes made after this run: "
+                    f"they must type {force_phrase}"
+                ),
+                "next_step": "await_user_typed_confirmation",
+            }
+        )
+        return result
+
+    def rollback(self, run_id: str, confirmation: str, force: bool = False) -> dict[str, Any]:
         if self.read_only:
             raise ConfigurationError("This MCP server is read-only")
-        self.run_report(run_id)
-        expected = f"ROLLBACK {run_id}" + (" FORCE" if force else "")
-        if approval_phrase != expected:
+        manifest = self.run_report(run_id)
+        if run_id != self.awaiting_rollback:
             raise ConfigurationError(
-                f"Review the run and provide the exact approval phrase: {expected}"
+                "This run is not the one awaiting confirmation. Call review_run, show it, and "
+                "ask the user to type the rollback confirmation."
             )
+        names = rollback_subjects(manifest)
+        if not names:
+            raise ConfigurationError("This run made no changes that can be rolled back")
+        verb = rollback_verb(force)
+        if not confirmation_matches(confirmation, names, verb):
+            raise ConfigurationError(
+                "Rollback approval missing. Ask the user to type exactly: "
+                f"{confirmation_phrase(names, verb)} — then pass their message as confirmation."
+            )
+        # Check the Azure connection first so a sign-in problem does not use up the confirmation.
+        self.service._require_client()
+        self.awaiting_rollback = None
         return self.service.rollback({"run_id": run_id, "confirmation": "ROLLBACK", "force": force})
 
 
@@ -560,10 +630,10 @@ def create_server(service: GuiService, read_only: bool = False) -> Any:
 
     @server.tool(annotations=read, structured_output=False)
     def review_run(run_id: str) -> Any:
-        """Inspect a run's results/backups before rollback. Includes the normal rollback phrase."""
-        return adapter.call(
-            lambda: {"report": adapter.run_report(run_id), "approval_phrase": f"ROLLBACK {run_id}"}
-        )
+        """Inspect a run's results/backups before rollback. Returns the confirmation_phrase
+        (rollback "Rule name") the user must type to approve rolling it back.
+        """
+        return adapter.call(lambda: adapter.review_run(run_id))
 
     if not read_only:
 
@@ -577,12 +647,14 @@ def create_server(service: GuiService, read_only: bool = False) -> Any:
             return adapter.call(lambda: adapter.apply(plan_file, confirmation))
 
         @server.tool(annotations=write, structured_output=False)
-        def rollback_changes(run_id: str, approval_phrase: str, force: bool = False) -> Any:
-            """WRITE AZURE: restore a reviewed run after user approval: ROLLBACK <run_id>.
-            Force overwrites subsequent edits and requires separate user approval and a phrase
-            ending in FORCE. Normal rollback refuses changed data.
+        def rollback_changes(run_id: str, confirmation: str, force: bool = False) -> Any:
+            """WRITE AZURE: roll back the most recently reviewed run after the user's approval.
+            confirmation must be the user's own chat message, verbatim, e.g. rollback "Rule name"
+            (the confirmation_phrase from review_run). Never write it on the user's behalf.
+            Normal rollback refuses data changed after the run. force=true overwrites those
+            changes and needs the user to type force rollback "Rule name" instead.
             """
-            return adapter.call(lambda: adapter.rollback(run_id, approval_phrase, force))
+            return adapter.call(lambda: adapter.rollback(run_id, confirmation, force))
 
     return server
 

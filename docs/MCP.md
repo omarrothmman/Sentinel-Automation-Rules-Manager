@@ -100,8 +100,13 @@ Plans return a readable before/after summary and structured data. Review the sco
 then type the `deploy "<name>"` confirmation. Read-only/destructive tool annotations describe
 behavior; they are not authorization.
 
-Rollback requires `ROLLBACK <run ID>`. Overwriting later edits additionally requires `force=true`
-and the phrase `ROLLBACK <run ID> FORCE`. The server validates inventory scope, backs up attempted
+Rollback also writes to Azure, so it uses the same typed approval. `review_run` returns a
+`confirmation_phrase` naming what the run changed, for example `rollback "Close known benign
+incidents"`. The user types it and the client passes their message as `confirmation` to
+`rollback_changes`. Only the most recently reviewed run can be rolled back, and each confirmation
+works once. Normal rollback refuses data changed after the run; overwriting those later edits
+needs `force=true` and the user typing the `force_confirmation_phrase`, for example
+`force rollback "Close known benign incidents"`. The server validates inventory scope, backs up attempted
 writes, rechecks live state and verifies results through the existing engine. Per-workspace failures
 are returned with `isError=true` while retaining all successful results and the run ID. There is
 no transaction across workspaces; rollback must be explicitly requested after partial failures.
