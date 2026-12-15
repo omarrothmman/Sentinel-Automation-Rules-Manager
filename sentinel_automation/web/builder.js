@@ -13,11 +13,33 @@ function builderActionFields(row) {
   const fields = {
     RunPlaybook:'<label>Logic App resource ID<input data-field="resource" required placeholder="/subscriptions/.../resourceGroups/.../providers/Microsoft.Logic/workflows/..."></label><label>Playbook tenant ID<input data-field="tenant" required placeholder="Tenant UUID"></label>',
     Severity:`<label>Severity<select data-field="value">${builderOptions(['High','Medium','Low','Informational'])}</select></label>`,
-    Status:`<label>Status<select data-field="value">${builderOptions(['New','Active','Closed'])}</select></label><label>Classification when closing<select data-field="classification">${builderOptions(['Undetermined','TruePositive','BenignPositive','FalsePositive'])}</select></label>`,
+    Status:`<label>Status<select data-field="value">${builderOptions(['New','Active','Closed'])}</select></label><label data-closing>Classification<select data-field="classification">${builderOptions(Object.keys(builderReasons))}</select></label><label data-closing data-reason>Closing reason<select data-field="reason"></select></label><label data-closing style="grid-column:1/-1">Closing comment (optional)<textarea data-field="comment" rows="2" maxlength="1000" placeholder="Why these incidents are safe to close"></textarea></label>`,
     Tags:'<label>Tags, one per line<textarea data-field="value" rows="2" required></textarea></label>',
     AddIncidentTask:'<label>Task title<input data-field="title" required></label><label>Description<textarea data-field="description" rows="2"></textarea></label>'
   };
   row.querySelector('.builder-action-fields').innerHTML = fields[kind];
+  if (kind === 'Status') {
+    row.querySelector('[data-field="value"]').addEventListener('change', () => builderSyncClosing(row));
+    row.querySelector('[data-field="classification"]').addEventListener('change', () => builderSyncClosing(row));
+    builderSyncClosing(row);
+  }
+}
+// Sentinel's closing reasons per classification (mirrors CLASSIFICATION_REASONS in builder.py).
+const builderReasons = {
+  Undetermined: [],
+  TruePositive: ['SuspiciousActivity'],
+  BenignPositive: ['SuspiciousButExpected'],
+  FalsePositive: ['IncorrectAlertLogic','InaccurateData']
+};
+function builderSyncClosing(row) {
+  const closing = row.querySelector('[data-field="value"]').value === 'Closed';
+  row.querySelectorAll('[data-closing]').forEach(label => label.hidden = !closing);
+  const reasons = builderReasons[row.querySelector('[data-field="classification"]').value] || [];
+  const reason = row.querySelector('[data-field="reason"]');
+  const current = reason.value;
+  reason.innerHTML = builderOptions(reasons);
+  if (reasons.includes(current)) reason.value = current;
+  row.querySelector('[data-reason]').hidden = !closing || !reasons.length;
 }
 function builderAction() {
   const row = document.createElement('fieldset'); row.className = 'builder-row';
@@ -68,7 +90,14 @@ function builderProperties() {
     if(kind==='RunPlaybook') { actionType=kind; config={logicAppResourceId:read(row,'resource'),tenantId:read(row,'tenant')}; }
     else if(kind==='AddIncidentTask') { actionType=kind; config={title:read(row,'title'),description:read(row,'description')}; }
     else if(kind==='Severity') config={severity:read(row,'value')};
-    else if(kind==='Status') {config={status:read(row,'value')};if(config.status==='Closed')config.classification=read(row,'classification');}
+    else if(kind==='Status') {
+      config={status:read(row,'value')};
+      if(config.status==='Closed') {
+        config.classification=read(row,'classification');
+        if((builderReasons[config.classification]||[]).length) config.classificationReason=read(row,'reason');
+        const comment=read(row,'comment'); if(comment) config.classificationComment=comment;
+      }
+    }
     else config={labels:lines(read(row,'value')).map(labelName=>({labelName,labelType:'User'}))};
     return {order:index+1,actionType,actionConfiguration:config};
   });

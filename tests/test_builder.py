@@ -68,3 +68,65 @@ class BuilderTests(unittest.TestCase):
                     ]
                 with self.assertRaises(ConfigurationError):
                     validate_builder_rule(rule)
+
+    def close(self, **config):
+        rule = copy.deepcopy(self.rule)
+        rule["actions"] = [
+            {"order": 1, "actionType": "ModifyProperties", "actionConfiguration": config}
+        ]
+        return rule
+
+    def test_closing_reason_and_comment(self):
+        for config in (
+            {
+                "status": "Closed",
+                "classification": "BenignPositive",
+                "classificationReason": "SuspiciousButExpected",
+                "classificationComment": "Expected scanner traffic",
+                "labels": [{"labelName": "auto-closed", "labelType": "User"}],
+            },
+            {
+                "status": "Closed",
+                "classification": "FalsePositive",
+                "classificationReason": "InaccurateData",
+            },
+            {"status": "Closed", "classification": "Undetermined"},
+        ):
+            with self.subTest(config=config):
+                rule = self.close(**config)
+                self.assertEqual(validate_builder_rule(rule), rule)
+
+    def test_invalid_closing_settings_are_rejected(self):
+        for config in (
+            {"status": "Closed"},
+            {"status": "Closed", "classification": "TruePositive"},
+            {
+                "status": "Closed",
+                "classification": "TruePositive",
+                "classificationReason": "InaccurateData",
+            },
+            {
+                "status": "Closed",
+                "classification": "Undetermined",
+                "classificationReason": "SuspiciousActivity",
+            },
+            {
+                "status": "Closed",
+                "classification": "FalsePositive",
+                "classificationReason": "IncorrectAlertLogic",
+                "classificationComment": "  ",
+            },
+            {"status": "Active", "classification": "BenignPositive"},
+            {"severity": "Low", "classificationComment": "not closing"},
+        ):
+            with self.subTest(config=config), self.assertRaises(ConfigurationError):
+                validate_builder_rule(self.close(**config))
+
+    def test_example_rule_is_builder_compatible(self):
+        from pathlib import Path
+
+        from sentinel_automation.rules import load_deployment_file
+
+        example = Path(__file__).resolve().parents[1] / "examples" / "known-benign-closure.json"
+        _, properties = load_deployment_file(example)
+        self.assertEqual(validate_builder_rule(properties), properties)

@@ -29,6 +29,44 @@ OPERATORS = {
     "EndsWith",
     "NotEndsWith",
 }
+# Sentinel's closing reasons for each classification; Undetermined takes no reason.
+CLASSIFICATION_REASONS = {
+    "Undetermined": set(),
+    "TruePositive": {"SuspiciousActivity"},
+    "BenignPositive": {"SuspiciousButExpected"},
+    "FalsePositive": {"IncorrectAlertLogic", "InaccurateData"},
+}
+MODIFY_FIELDS = {
+    "severity",
+    "status",
+    "classification",
+    "classificationReason",
+    "classificationComment",
+    "labels",
+}
+CLOSING_FIELDS = {"classification", "classificationReason", "classificationComment"}
+
+
+def _validate_closing(config: dict[str, Any]) -> None:
+    """Closing fields must come together with status Closed and use a matching reason."""
+    if config.get("status") != "Closed":
+        if CLOSING_FIELDS & set(config):
+            raise ConfigurationError("Classification settings apply only when closing incidents")
+        return
+    classification = config.get("classification")
+    if classification not in CLASSIFICATION_REASONS:
+        raise ConfigurationError("Choose a closure classification")
+    reasons = CLASSIFICATION_REASONS[classification]
+    reason = config.get("classificationReason")
+    if reasons and reason not in reasons:
+        raise ConfigurationError(
+            f"Choose a closing reason for {classification}: {', '.join(sorted(reasons))}"
+        )
+    if not reasons and reason is not None:
+        raise ConfigurationError("Undetermined closures take no closing reason")
+    comment = config.get("classificationComment")
+    if comment is not None and (not isinstance(comment, str) or not comment.strip()):
+        raise ConfigurationError("Closing comment must be text; leave it out if not needed")
 
 
 def validate_builder_rule(value: Any) -> dict[str, Any]:
@@ -92,8 +130,9 @@ def validate_builder_rule(value: Any) -> dict[str, Any]:
             if not isinstance(config.get("title"), str) or not config["title"].strip():
                 raise ConfigurationError("Enter a task title")
         elif kind == "ModifyProperties":
-            if not config or set(config) - {"severity", "status", "classification", "labels"}:
+            if not config or set(config) - MODIFY_FIELDS:
                 raise ConfigurationError("Unsupported incident action settings")
+            _validate_closing(config)
             if "severity" in config and config["severity"] not in {
                 "High",
                 "Medium",
@@ -103,13 +142,6 @@ def validate_builder_rule(value: Any) -> dict[str, Any]:
                 raise ConfigurationError("Choose a valid severity")
             if "status" in config and config["status"] not in {"New", "Active", "Closed"}:
                 raise ConfigurationError("Choose a valid status")
-            if config.get("status") == "Closed" and config.get("classification") not in {
-                "Undetermined",
-                "TruePositive",
-                "BenignPositive",
-                "FalsePositive",
-            }:
-                raise ConfigurationError("Choose a closure classification")
             if "labels" in config and (
                 not isinstance(config["labels"], list)
                 or not config["labels"]
