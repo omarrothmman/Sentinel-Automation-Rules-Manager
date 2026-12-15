@@ -105,12 +105,14 @@ def result_text(data: dict[str, Any]) -> str:
     if data.get("next_step") == "review_plan":
         lines.append("\nNext: call review_plan for this saved plan before asking for approval.")
         return "\n".join(lines)
+    if not data.get("approval_required"):
+        lines.append(f"\n{data['approval_question']}")
+        return "\n".join(lines)
     lines.append(f"\n## FINAL APPROVAL\n{data['approval_question']}")
-    if data.get("approval_required"):
-        lines.append(
-            "STOP here. The user must type the confirmation themselves in their next message. "
-            "Do not type it for them and do not call apply_changes until they do."
-        )
+    lines.append(
+        "STOP here. The user must type the confirmation themselves in their next message. "
+        "Do not type it for them and do not call apply_changes until they do."
+    )
     return "\n".join(lines)
 
 
@@ -261,11 +263,11 @@ class SentinelMcp:
                 "Final approval missing. Ask the user to type exactly: "
                 f"{confirmation_phrase(names)} — then pass their message as confirmation."
             )
+        # Check the Azure connection first so a sign-in problem does not use up the confirmation.
+        client = self.service._require_client()
         # Single use: a confirmation never carries over to a re-run or another plan.
         self.awaiting_confirmation = None
-        run_id, report = apply_plan(
-            self.service._require_client(), plan, self.service.config.state_dir
-        )
+        run_id, report = apply_plan(client, plan, self.service.config.state_dir)
         return {"run_id": run_id, "report": report}
 
     def rollback(self, run_id: str, approval_phrase: str, force: bool = False) -> dict[str, Any]:

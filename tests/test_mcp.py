@@ -136,6 +136,47 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         readonly = SentinelMcp(self.service, read_only=True)
         self.assertTrue(readonly.call(lambda: readonly.apply("test.json", 'deploy "x"')).isError)
 
+    async def test_disconnected_apply_keeps_confirmation_pending(self):
+        planned = self.adapter.planned(
+            self.service.watchlists(
+                {
+                    "request": "plan",
+                    "targets": self.target.key,
+                    "alias": "AllowedIPs",
+                    "action": "update",
+                    "key_column": "IP",
+                    "key_value": "10.0.0.1",
+                    "values": {"Note": "after sign-in"},
+                }
+            )
+        )
+        self.adapter.review(planned["plan_file"])
+        client, self.service.client = self.service.client, None
+        failed = self.adapter.call(
+            lambda: self.adapter.apply(planned["plan_file"], 'deploy "AllowedIPs"')
+        )
+        self.assertTrue(failed.isError)
+        self.assertIn("Connect to Azure first", failed.content[0].text)
+        self.service.client = client
+        applied = self.adapter.apply(planned["plan_file"], 'deploy "AllowedIPs"')
+        self.assertTrue(applied["report"]["successful"])
+
+    def test_no_change_review_has_no_approval_prompt(self):
+        from sentinel_automation.mcp_server import result_text
+
+        text = result_text(
+            {
+                "plan": {"operation": "set-enabled", "targets": []},
+                "plan_file": "p.json",
+                "deployment_review": {"workspaces": [], "counts": {}},
+                "approval_required": False,
+                "approval_question": "No changes to deploy.",
+                "next_step": "done",
+            }
+        )
+        self.assertIn("No changes to deploy.", text)
+        self.assertNotIn("FINAL APPROVAL", text)
+
     async def test_review_is_specific_to_plan_and_current_session(self):
         def plan(note):
             return self.adapter.planned(
