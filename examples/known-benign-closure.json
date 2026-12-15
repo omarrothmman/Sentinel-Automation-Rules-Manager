@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "logical_name": "known-benign-closure",
-  "rule_id": "11111111-1111-4111-8111-111111111111",
+  "rule_id": "4b528d5e-980b-45c4-aead-db1054d7bd31",
   "properties": {
     "displayName": "Known Benign Incident Closure",
     "order": 100,
@@ -14,7 +14,7 @@
           "conditionType": "Property",
           "conditionProperties": {
             "propertyName": "IncidentTitle",
-            "operator": "Contains",
+            "operator": "Equals",
             "propertyValues": [
               "Known benign test incident"
             ]
@@ -30,7 +30,13 @@
           "status": "Closed",
           "classification": "BenignPositive",
           "classificationReason": "SuspiciousButExpected",
-          "classificationComment": "Closed by the sanitized example automation rule"
+          "classificationComment": "Auto-closed: title exactly matches the scheduled benign test incident. Reopen if the title was not produced by the test.",
+          "labels": [
+            {
+              "labelName": "auto-closed",
+              "labelType": "User"
+            }
+          ]
         }
       }
     ]
