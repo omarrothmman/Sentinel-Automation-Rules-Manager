@@ -59,13 +59,26 @@ to deploy immediately first creates a local plan. The client calls `review_plan`
 the deployment scope, status counts and before/after changes, then asks whether to apply
 that exact saved plan. Planning and review do not change Azure.
 
-`apply_changes` rejects plans that have not been reviewed in the current MCP server
-session. A changed plan needs another review and fresh user approval. After restarting
-the MCP server, review saved plans again. The review response includes an
-`approval_question`, `approval_required`, and `next_step` to guide the client. Users can
-approve naturally in chat; the client supplies the exact hash-bound phrase only after
-that approval. The server can enforce review order and plan integrity, but cannot verify
-that a human approved: the client must still pause and obtain consent.
+### Final approval: `deploy "<rule name>"`
+
+Before anything is written to Azure, the user must type a final confirmation themselves.
+`review_plan` returns a `confirmation_phrase` built from the plan, for example:
+
+```text
+deploy "Close known benign incidents"
+```
+
+The client shows the review, asks the user to type that phrase, and stops. Only after the
+user's own message contains it does the client call `apply_changes` with `confirmation` set to
+that message. "yes", "ok" or the original request do not count. For watchlist row changes the
+name is the watchlist alias; when a plan touches several rules the phrase lists each name,
+for example `deploy "Rule A", "Rule B"`. Matching ignores case and accepts curly quotes and
+names in any order; a single name may be typed without quotes.
+
+`apply_changes` only accepts the most recently reviewed plan in the current MCP server session,
+and each confirmation works once. A changed plan, a new plan, or a server restart needs a new
+review and a newly typed confirmation. The server checks the text, but it cannot prove that a
+human typed it rather than the client: clients must keep their own tool-approval prompts on.
 
 | Tools | Purpose |
 | --- | --- |
@@ -75,7 +88,7 @@ that a human approved: the client must still pause and obtain consent.
 | `list_watchlists`, `get_watchlist`, `export_watchlist` | Inspect rows and return CSV |
 | `plan_rule_change`, `plan_deploy_rule`, `plan_watchlist_change` | Save previews without writing Azure |
 | `list_history`, `review_plan`, `review_run` | Inspect shared plans, changes, results and backups |
-| `apply_changes`, `rollback_changes` | Write Azure after review and explicit approval |
+| `apply_changes`, `rollback_changes` | Write Azure after review and the user's typed confirmation |
 
 Scope is comma-separated workspace keys/tags or explicit `all`, just like the CLI. There is no
 implicit all-workspace default. Watchlists must already exist under the same alias. Row updates
@@ -84,10 +97,8 @@ plans removal of rows absent from the CSV. `get_watchlist` pages returned rows w
 `limit` (maximum 500); it currently reads the full watchlist from Azure for each call.
 
 Plans return a readable before/after summary and structured data. Review the scope and changes,
-then approve. `apply_changes` requires `APPLY <full plan integrity hash>` from that exact preview;
-an arbitrary `APPLY` string is rejected. This binds the call to a reviewed artifact, but cannot
-prove a human approved it: clients must retain their tool approval controls and follow the server
-instructions. Read-only/destructive tool annotations describe behavior; they are not authorization.
+then type the `deploy "<name>"` confirmation. Read-only/destructive tool annotations describe
+behavior; they are not authorization.
 
 Rollback requires `ROLLBACK <run ID>`. Overwriting later edits additionally requires `force=true`
 and the phrase `ROLLBACK <run ID> FORCE`. The server validates inventory scope, backs up attempted
